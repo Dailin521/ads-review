@@ -63,7 +63,7 @@ async function main(){
     ensure(end>=cfg.start);
     let raw;
     try{
-      raw=await fetchReport({token,accountId:cfg.accountId,start:cfg.start,end,version:cfg.version,baseline:cfg.baseline,appId:cfg.appId});
+      raw=await fetchReport({token,accountId:cfg.accountId,start:cfg.start,end,version:cfg.version,baseline:cfg.baseline,appId:cfg.appId,inspectGrant:mode==='check'});
     }catch(err){
       if(err.diagnostic)console.error('::error::Meta read check: '+err.diagnostic);
       if(err.message==='Meta authentication failed')console.error('::error::Check the Meta token and its expiry.');

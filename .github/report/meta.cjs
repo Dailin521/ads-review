@@ -122,7 +122,7 @@ function scopedAds(rows, baseline, appId, start, end) {
   return selected;
 }
 
-async function read({token,accountId,start,end,version='v27.0',baseline,appId}) {
+async function read({token,accountId,start,end,version='v27.0',baseline,appId,inspectGrant}) {
   check(typeof token === 'string' && token && !/\s/.test(token) &&
     typeof accountId === 'string' && /^(act_)?\d+$/.test(accountId) &&
     (!appId || validId(appId)) && /^v?\d+\.\d+$/.test(version) && validDay(start) && validDay(end)
@@ -131,6 +131,21 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId}) 
   const api = graphClient(token,'v' + version.replace(/^v/,''));
   const meta = await api.get(account,{fields:'currency,timezone_name'});
   check(meta.currency === 'USD' && meta.timezone_name === 'Asia/Tokyo','Account currency or timezone mismatch');
+  if (inspectGrant) {
+    // Meta's debugger accepts the app developer's own user token. Never print its response.
+    let info;
+    try { info = (await api.get('debug_token',{input_token:token})).data; }
+    catch { /* Some token types cannot inspect themselves. */ }
+    if (info?.is_valid && Array.isArray(info.scopes)) {
+      check(info.scopes.includes('ads_read') && !info.scopes.some(s=>s==='ads_management'||s==='business_management'),
+        'Unexpected permission scope');
+      const expiries = [info.expires_at,info.data_access_expires_at].filter(n=>Number.isSafeInteger(n)&&n>0);
+      if (expiries.length) {
+        const days = (Math.min(...expiries)*1000-Date.now())/86400000;
+        console.log('Read-only grant verified. Renewal window: '+(days<1?'today':days<7?'within a week':days<28?'within four weeks':'at least four weeks')+'.');
+      } else console.log('Read-only grant verified. No fixed expiry reported.');
+    } else console.log('Grant expiry unavailable.');
+  }
   const scope = scopedAds(await api.list(account + '/ads',{
     fields:'id,name,effective_status,campaign{id,name},adset{id,name,promoted_object}',
     // This edge rejects requests for deleted objects (1815001). Retain archived history.
@@ -145,6 +160,13 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId}) 
       const value = ids.slice(i,i+50);
       const filtering = JSON.stringify([{field:'ad.id',operator:'IN',value}]);
       const page = await api.list(account+'/insights',{...common,...query,filtering});
+      // Account-level filters can omit archived ads. Re-query missing historical IDs directly.
+      for (const id of value) {
+        if (!scope.get(id).old || page.some(r=>r.ad_id===id)) continue;
+        const own = await api.list(id+'/insights',{...common,...query});
+        check(own.every(r=>r.ad_id===id),'Unexpected ad in individual report');
+        page.push(...own);
+      }
       for (const r of page) {
         check(value.includes(r.ad_id), 'Unexpected ad in scoped query');
         if (query.time_increment) {
@@ -183,7 +205,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId}) 
   }
   for (const {old,...ad} of scope.values()) {
     if (!included.has(ad.id)) {
-      check(!old,'Historical ad data missing');
+      check(!old,old?.status==='archived'?'Archived performance missing':'Historical ad data missing');
       continue;
     }
     const country = countries.get(ad.id);
