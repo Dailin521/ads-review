@@ -1,0 +1,90 @@
+name: Refresh encrypted report
+on:
+  schedule:
+    - cron: '0 2 * * *' # 10:00 in Asia/Shanghai
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'verify = offline checks, check = read Meta only, publish = update through yesterday'
+        type: choice
+        required: true
+        default: verify
+        options: [verify, check, publish]
+concurrency:
+  group: encrypted-report
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - name: Read trusted files at this revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for item in .github/report/{model,meta,refresh}.cjs index.html; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/$item?ref=$GITHUB_SHA" \
+              -H 'Accept: application/vnd.github.raw+json' > "${item##*/}"
+          done
+          node --check meta.cjs
+          node --check model.cjs
+          node --check refresh.cjs
+      - name: Validate settings and rebuild privately
+        id: build
+        env:
+          MODE: ${{ inputs.mode || 'publish' }}
+          REPORT_KEY: ${{ secrets.REPORT_KEY }}
+          REPORT_LAYOUT: ${{ secrets.REPORT_LAYOUT }}
+          REPORT_SETTINGS: ${{ secrets.REPORT_SETTINGS }}
+          META_ADS_TOKEN: ${{ (inputs.mode != 'verify' && secrets.META_ADS_TOKEN) || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == schedule && -z "$META_ADS_TOKEN" ]]; then
+            echo "::warning::Waiting for META_ADS_TOKEN. Skipping this schedule without publishing."
+            exit 0
+          fi
+          node refresh.cjs
+          if [[ "$MODE" == publish ]]; then
+            test -s candidate.html
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Commit only the authenticated encrypted page
+        if: steps.build.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          if ! cmp -s index.html candidate.html; then
+            old_sha=$(git hash-object index.html)
+            jq -n --arg sha "$old_sha" --rawfile page candidate.html \
+              '{message:"Refresh encrypted snapshot",branch:"main",sha:$sha,content:($page|@base64)}' |
+              gh api --method PUT "$api/contents/index.html" --input - --jq .commit.sha
+          fi
+      - name: Request Pages build and confirm the served bytes
+        if: steps.build.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/pages"
+          url=$(gh api "$api" --jq .html_url)
+          [[ "$url" == https://* ]]
+          check_live(){
+            curl --fail --silent --show-error --max-time 25 "$url" --output live.html && cmp -s live.html candidate.html
+          }
+          if check_live; then exit 0; fi
+          gh api --method POST "$api/builds" --silent
+          for attempt in {1..30}; do
+            sleep 12
+            if check_live; then echo 'Live page verified.'; exit 0; fi
+          done
+          echo '::error::Pages verification pending. Check the deployment before retrying.'
+          exit 1

@@ -1,0 +1,255 @@
+'use strict';
+
+// Read only. Never expose transport exceptions, Graph responses or pagination URLs to CI logs.
+const {setTimeout: sleep} = require('node:timers/promises');
+const statuses = ['ACTIVE','PAUSED','ARCHIVED','DELETED','CAMPAIGN_PAUSED','ADSET_PAUSED',
+  'PENDING_REVIEW','DISAPPROVED','PREAPPROVED','PENDING_BILLING_INFO','IN_PROCESS','WITH_ISSUES'];
+const progress = [25,50,75,95,100];
+class SafeError extends Error {}
+function check(ok, message = 'Malformed or incomplete Meta report') {
+  if (!ok) throw new SafeError(message);
+}
+const validId = v => typeof v === 'string' && /^\d+$/.test(v);
+const validDay = v => typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v)
+  && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().startsWith(v);
+function amount(v, money = false) {
+  check((typeof v === 'number' || typeof v === 'string') && /^\d+(\.\d+)?$/.test(v)
+    && Number.isFinite(+v) && (money || Number.isSafeInteger(+v)), 'Invalid numeric metric');
+  return +v;
+}
+function action(items, type) {
+  if (items == null) return null;
+  check(Array.isArray(items));
+  const entries = type ? items.filter(i => i.action_type === type) : items;
+  check(entries.length <= 1, 'Ambiguous action breakdown');
+  return entries.length ? amount(entries[0].value) : null;
+}
+function metrics(row, name, asset = false) {
+  const links = action(row.actions, 'link_click');
+  return {name, imp:amount(row.impressions), spend:amount(row.spend,true),
+    clicks:!asset && row.inline_link_clicks != null ? amount(row.inline_link_clicks) : links,
+    inst:action(row.actions,'mobile_app_install')};
+}
+
+function graphClient(token, version) {
+  async function get(edge, query) {
+    const url = new URL('https://graph.facebook.com/' + version + '/' + edge);
+    url.search = new URLSearchParams(query);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let response, body;
+      try {
+        response = await fetch(url, {method:'GET', redirect:'error', signal:AbortSignal.timeout(45000),
+          headers:{Authorization:'Bearer ' + token}});
+        body = await response.json();
+      } catch { /* Deliberately discard diagnostic text. */ }
+      if (response?.ok && body && !body.error) return body;
+      const code = body?.error?.code;
+      const retry = !response || response.status === 429 || response.status >= 500 ||
+        body?.error?.is_transient || [1,2,4,17,32,613,80000,80004].includes(code);
+      if (!retry || attempt === 3) {
+        const err = new SafeError(retry ? 'Meta temporarily unavailable or rate limited'
+          : code === 190 ? 'Meta authentication failed' : 'Meta rejected a read request');
+        err.unsupported = code === 100 && !retry;
+        throw err;
+      }
+      const seconds = Number(response?.headers?.get('retry-after')) || 0;
+      await sleep(Math.min(120,Math.max(seconds,2 ** (attempt+1))) * 1000);
+    }
+  }
+  async function list(edge, query) {
+    const rows = [], seen = new Set();
+    let cursor = {};
+    for (;;) {
+      const page = await get(edge, {...query,limit:'200',...cursor});
+      check(Array.isArray(page.data));
+      rows.push(...page.data);
+      if (!page.paging?.next) return rows;
+      // Rebuild each request on the fixed Graph origin. Never replay next or its credentials.
+      const after = page.paging.cursors?.after || new URL(page.paging.next).searchParams.get('after');
+      check(typeof after === 'string' && after && !seen.has(after) && seen.size < 10000,
+        'Missing or repeated Meta page cursor');
+      seen.add(after);
+      cursor = {after};
+    }
+  }
+  return {get,list};
+}
+
+function scopedAds(rows, baseline, appId, start, end) {
+  const known = new Map(), series = new Set(), selected = new Map(), names = new Set();
+  const needed = new Set(baseline.ads.map(r=>r.name));
+  for (const ad of baseline.ads) {
+    const matches = rows.filter(r => ad.id ? r.id === ad.id :
+      r.name === ad.name && r.adset?.name === ad.group && r.campaign?.name === ad.campaign);
+    check(matches.length <= 1, 'Ambiguous baseline ad');
+    if (!matches.length) continue;
+    const r = matches[0];
+    check(validId(r.campaign?.id) && !known.has(r.id), 'Missing baseline campaign identity');
+    known.set(r.id,ad);
+    series.add(r.campaign.id);
+  }
+  for (const r of rows) {
+    const old = known.get(r.id), game = r.adset?.promoted_object?.application_id;
+    if (appId && game && String(game) !== appId) {
+      check(!old, 'Application differs from baseline');
+      continue;
+    }
+    if (!old && !series.has(r.campaign?.id) && !(appId && String(game) === appId)) continue;
+    check(validId(r.id) && validId(r.campaign?.id) && statuses.includes(r.effective_status));
+    check([r.name,r.campaign.name,r.adset?.name].every(s=>typeof s==='string' && s.trim() && !/[<>\x00-\x1f]/.test(s)),
+      'Invalid ad labels');
+    check(!selected.has(r.id) && !names.has(r.name), 'Duplicate ad name or ID');
+    names.add(r.name);
+    const s = r.effective_status;
+    const status = ['ARCHIVED','DELETED'].includes(s) ? 'archived' : s === 'ACTIVE' ? 'active'
+      : s.endsWith('PAUSED') ? 'inactive' : 'not_delivering';
+    selected.set(r.id,{id:r.id,name:r.name,group:r.adset.name,campaign:r.campaign.name,status,old});
+    if (old) needed.delete(old.name);
+  }
+  check(selected.size && !needed.size,'Baseline ads missing, including archived ads');
+  return selected;
+}
+
+async function read({token,accountId,start,end,version='v27.0',baseline,appId}) {
+  check(typeof token === 'string' && token && !/\s/.test(token) &&
+    typeof accountId === 'string' && /^(act_)?\d+$/.test(accountId) &&
+    (!appId || validId(appId)) && /^v?\d+\.\d+$/.test(version) && validDay(start) && validDay(end)
+    && start <= end && Array.isArray(baseline?.ads), 'Invalid Meta report configuration');
+  const account = 'act_' + accountId.replace(/^act_/,'');
+  const api = graphClient(token,'v' + version.replace(/^v/,''));
+  const meta = await api.get(account,{fields:'currency,timezone_name'});
+  check(meta.currency === 'USD' && meta.timezone_name === 'Asia/Tokyo','Account currency or timezone mismatch');
+  const scope = scopedAds(await api.list(account + '/ads',{
+    fields:'id,name,effective_status,campaign{id,name},adset{id,name,promoted_object}',
+    effective_status:JSON.stringify(statuses)
+  }),baseline,appId,start,end);
+  const common = {level:'ad',time_range:JSON.stringify({since:start,until:end}),
+    use_unified_attribution_setting:'true',action_report_time:'mixed'};
+  const ids = [...scope.keys()];
+  async function insights(query) {
+    const rows = [];
+    for (let i=0; i<ids.length; i+=50) {
+      const value = ids.slice(i,i+50);
+      const filtering = JSON.stringify([{field:'ad.id',operator:'IN',value}]);
+      const page = await api.list(account+'/insights',{...common,...query,filtering});
+      for (const r of page) {
+        check(value.includes(r.ad_id), 'Unexpected ad in scoped query');
+        if (query.time_increment) {
+          check(validDay(r.date_start) && r.date_start === r.date_stop &&
+            r.date_start >= start && r.date_start <= end, 'Unexpected daily range');
+        } else check(r.date_start === start && r.date_stop === end, 'Unexpected report range');
+        rows.push(r);
+      }
+    }
+    return rows;
+  }
+  const fields = 'ad_id,impressions,spend,inline_link_clicks,actions';
+  const daily = [], video = [], ads = [], channels = [], assets = [], geo = [];
+  const days = new Set(), included = new Set(), countries = new Map();
+  for (const r of await insights({time_increment:'1', fields:[fields,'video_play_actions',
+    ...progress.map(p=>'video_p'+p+'_watched_actions')].join(',')})) {
+    const name = scope.get(r.ad_id).name, date = r.date_start, key = r.ad_id + '/' + date;
+    check(!days.has(key),'Duplicate daily ad row');
+    days.add(key);
+    const m = metrics(r,name);
+    if (!m.imp && !m.spend && !m.clicks && m.inst == null) continue;
+    included.add(r.ad_id);
+    daily.push({date,...m});
+    if (m.imp) {
+      const v = {name,date,imp:m.imp,plays:action(r.video_play_actions),v3:action(r.actions,'video_view')};
+      for (const p of progress) v['p'+p] = action(r['video_p'+p+'_watched_actions']);
+      video.push(v);
+    }
+  }
+  check(daily.length && video.some(v=>v.plays != null), 'Missing ad or video metrics');
+  for (const r of await insights({fields:'ad_id,impressions,spend',breakdowns:'country'})) {
+    if (!included.has(r.ad_id)) continue;
+    check(['BR','PH'].includes(r.country) && !countries.has(r.ad_id),'Unsupported or ambiguous ad country');
+    countries.set(r.ad_id,r.country);
+    geo.push({imp:amount(r.impressions),spend:amount(r.spend,true)});
+  }
+  for (const {old,...ad} of scope.values()) {
+    if (!included.has(ad.id)) {
+      check(!old,'Historical ad data missing');
+      continue;
+    }
+    const country = countries.get(ad.id);
+    check(country && (!old || old.country===country),'Missing or changed ad country');
+    ads.push({...ad,country});
+  }
+  const dimensions = new Set();
+  const placements = {
+    feed:'动态',stream:'动态',profile_feed:'个人主页动态',facebook_profile_feed:'个人主页动态',
+    instagram_profile_feed:'个人主页动态',instagram_stream:'动态',facebook_feed:'动态',
+    story:'快拍',stories:'快拍',facebook_stories:'快拍',instagram_stories:'快拍',
+    reels:'Reels',facebook_reels:'Facebook Reels',instagram_reels:'Instagram Reels',
+    marketplace:'Marketplace',search:'搜索结果',instagram_search:'搜索结果',
+    instagram_explore:'探索',instagram_explore_home:'探索首页',explore:'探索',
+    facebook_reels_overlay:'Reels 叠加广告',instream_video:'视频插播位',
+    rewarded_video:'激励视频',classic:'原生、横幅和插屏',threads_feed:'Threads 动态',
+    whatsapp_status:'状态',notification:'通知',facebook_notifications:'通知'
+  };
+  const platforms = {facebook:'Facebook',instagram:'Instagram',audience_network:'Audience Network',
+    messenger:'Messenger',threads:'Threads',whatsapp:'WhatsApp'};
+  for (const r of await insights({fields,breakdowns:'publisher_platform,platform_position,impression_device'})) {
+    check(included.has(r.ad_id) && r.publisher_platform && r.platform_position && r.impression_device,
+      'Incomplete placement breakdown');
+    check(Object.hasOwn(platforms,r.publisher_platform) &&
+      [r.platform_position,r.impression_device].every(s=>typeof s==='string' && /^[a-zA-Z0-9_ -]{1,80}$/.test(s)),
+      'Unknown placement or device');
+    const dim = [r.ad_id,r.publisher_platform,r.platform_position,r.impression_device].join('/');
+    check(!dimensions.has(dim),'Duplicate placement row');
+    dimensions.add(dim);
+    channels.push({...metrics(r,scope.get(r.ad_id).name), platform:platforms[r.publisher_platform],
+      placement:Object.hasOwn(placements,r.platform_position) ? placements[r.platform_position]
+        : r.platform_position.replaceAll('_',' '),device:r.impression_device});
+  }
+  const placed = new Set(channels.filter(r=>r.imp).map(r=>r.name));
+  check(video.every(v=>placed.has(v.name)),'Missing placement data');
+
+  // Dynamic video breakdowns have restricted metrics and may not be available at account level.
+  const files = new Map((baseline.assets || []).map(r=>[r.id,r.file]));
+  let missing = 0;
+  for (const ad of ads) {
+    let rows;
+    try {
+      rows = await api.list(ad.id+'/insights',{...common,fields:'impressions,spend,actions',breakdowns:'video_asset'});
+    } catch (e) {
+      if (!e.unsupported) throw e;
+      missing++;
+      continue;
+    }
+    if (!rows.length) missing++;
+    for (const r of rows) {
+      check(r.date_start===start && r.date_stop===end,'Unexpected asset range');
+      const obj = r.video_asset;
+      const id = typeof obj === 'string' ? obj : obj?.video_id || obj?.id;
+      const file = files.get(id) || obj?.video_name || obj?.name || obj?.title;
+      const ratio = typeof file === 'string' && (/^cropped_16x9_/i.test(file) ? '16x9'
+        : file.match(/(?:^|[_ -])(9x16|4x5|1x1|16x9)(?:\.mp4)?$/i)?.[1].toLowerCase());
+      if (!validId(id) || !ratio) {
+        missing++;
+        continue;
+      }
+      assets.push({...metrics(r,ad.name,true),id,file:'cover_'+ratio+'.mp4'});
+    }
+  }
+  if (missing || !assets.length) console.warn('Video format breakdown unavailable or partial. Unidentified assets excluded.');
+  const sum = (rows,key) => rows.reduce((n,r)=>n+r[key],0);
+  const sources = ['AllDaily','Campaigns','Groups','Geo','VideoDaily','Channels','Assets'].map(key=>{
+    // Group and campaign totals derive from the daily rows. Assets use all impressions as denominator.
+    const rows = key==='Channels' ? channels : key==='Geo' ? geo : daily;
+    return {key,imp:sum(rows,'imp'),spend:+sum(rows,'spend').toFixed(6)};
+  });
+  return {ads,daily,video,channels,assets,sources,period:{start,end}};
+}
+
+async function fetchReport(options) {
+  try { return await read(options); }
+  catch (e) {
+    const safe = new Error(e instanceof SafeError ? e.message : 'Meta report unavailable');
+    safe.stack = safe.message;
+    throw safe;
+  }
+}
+module.exports = {fetchReport};
