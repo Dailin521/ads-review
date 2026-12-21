@@ -50,6 +50,18 @@ function graphClient(token, version) {
         const err = new SafeError(retry ? 'Meta temporarily unavailable or rate limited'
           : code === 190 ? 'Meta authentication failed' : 'Meta rejected a read request');
         err.unsupported = code === 100 && !retry;
+        const category = edge.endsWith('/ads') ? 'inventory' : edge.endsWith('/insights')
+          ? query.breakdowns === 'country' ? 'countries' : query.breakdowns === 'video_asset' ? 'formats'
+          : query.breakdowns ? 'placements' : 'daily' : 'account';
+        const detail = String(body?.error?.message || '');
+        const hint = ['ads_read','ads_management','business_management','access level','app review',
+          'effective_status','promoted_object','action_report_time','action_attribution_windows',
+          'use_unified_attribution_setting','time_range','breakdowns','inline_link_clicks','video_asset',
+          'impression_device','platform_position','filtering','unsupported get request','permission',
+          'version','invalid parameter','too much data','appsecret_proof','development mode']
+          .filter(label=>detail.toLowerCase().includes(label));
+        const num = n=>Number.isSafeInteger(n)&&n>=0&&n<100000000?n:'-';
+        err.diagnostic = [category,num(response?.status),num(code),num(body?.error?.error_subcode),...hint].join(' ');
         throw err;
       }
       const seconds = Number(response?.headers?.get('retry-after')) || 0;
@@ -248,6 +260,7 @@ async function fetchReport(options) {
   try { return await read(options); }
   catch (e) {
     const safe = new Error(e instanceof SafeError ? e.message : 'Meta report unavailable');
+    if (e instanceof SafeError) safe.diagnostic = e.diagnostic || e.message;
     safe.stack = safe.message;
     throw safe;
   }

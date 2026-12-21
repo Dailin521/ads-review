@@ -25,7 +25,7 @@ function seal(html,shell,key){
 function render(layout,report,pictures){
   const {end}=report.period;
   const html=layout.replace('@@MONTH@@',end.slice(0,7).replace('-',' / '))
-    .replace('@@THROUGH@@','统计至 '+end+'（完整日）')
+    .replace('@@THROUGH@@','统计至 '+end+(report.period.partial?'（当日未完结）':'（完整日）'))
     .replace('/* REPORT */',()=>safeJSON(report))
     .replace('/* COVERS */',()=>safeJSON(pictures));
   ensure(!/@@MONTH@@|@@THROUGH@@|\/\* (REPORT|COVERS) \*\/|<video|<iframe|https?:|file:|\.mp4|\.csv/.test(html));
@@ -38,7 +38,7 @@ const sum=(rows,k)=>rows.reduce((a,b)=>a+(b[k]??0),0);
 let stage='read the protected settings';
 async function main(){
   const mode=process.env.MODE||'verify';
-  ensure(['verify','check','publish'].includes(mode));
+  ensure(['verify','check','publish','refresh-now'].includes(mode));
   const cfg=unpack(process.env.REPORT_SETTINGS),layout=unpack(process.env.REPORT_LAYOUT);
   const key=Buffer.from(process.env.REPORT_KEY,'base64url');
   ensure(key.length===32&&cfg.baseline.ads.length>0);
@@ -58,29 +58,36 @@ async function main(){
     stage='read Meta Ads Insights';
     const token=process.env.META_ADS_TOKEN?.trim();
     if(!token){console.error('::error::Missing META_ADS_TOKEN. The existing page has not changed.');process.exitCode=1;return}
-    const end=new Date(Date.now()+9*3600000-(mode==='check'?0:86400000)).toISOString().slice(0,10);
+    const partial=mode==='check'||mode==='refresh-now';
+    const end=new Date(Date.now()+9*3600000-(partial?0:86400000)).toISOString().slice(0,10);
     ensure(end>=cfg.start);
     let raw;
     try{
       raw=await fetchReport({token,accountId:cfg.accountId,start:cfg.start,end,version:cfg.version,baseline:cfg.baseline,appId:cfg.appId});
     }catch(err){
+      if(err.diagnostic)console.error('::error::Meta read check: '+err.diagnostic);
       if(err.message==='Meta authentication failed')console.error('::error::Check the Meta token and its expiry.');
       if(err.message==='Meta rejected a read request')console.error('::error::Check ads_read, asset assignment and supported Insights fields.');
       throw err;
     }
     stage='validate reporting scope, dates and metrics';
-    const period={start:cfg.start,end,partial:false};
+    const period={start:cfg.start,end,partial};
+    stage='validate mapping and aggregated totals';
     report=prepare(raw,cfg.baseline,cfg.series,key,period);
+    stage='reconcile daily and video totals';
     const {daily,video,channels,formats}=report;
     ensure(daily.length&&sum(daily,'imp')>0&&sum(daily,'inst')>0&&sum(daily,'clicks')>0);
     ensure(sum(video,'imp')===sum(daily,'imp')&&sum(video,'plays')>0&&sum(video,'v3')>0);
+    stage='reconcile placement totals';
     ensure(sum(channels,'imp')>0&&sum(channels,'spend')>0);
     ensure(Math.abs(sum(channels,'imp')-sum(daily,'imp'))<=Math.max(100,sum(daily,'imp')*.02));
+    stage='verify that all previous dates and ads are covered';
     ensure(end>=through&&old.ads.every(a=>report.ads.some(b=>a.name===b.name)));
     for(const date of new Set(old.daily.filter(r=>r.imp>0).map(r=>r.date))){
       ensure(daily.some(r=>r.date===date&&r.imp>0));
     }
     if(!formats.length)console.warn('::warning::No attributable video format breakdown for this snapshot.');
+    stage='check the output for private fields';
     const clean=safeJSON(report);
     for(const a of raw.ads){
       for(const s of [a.id,a.group,a.campaign,a.name]){
@@ -94,7 +101,7 @@ async function main(){
   const result=prev.html===html?current:seal(html,prev.shell,key);
   const proof=openPage(result,key,cfg.shellHash);
   ensure(proof.html===html&&proof.report.period.end===report.period.end);
-  if(mode==='publish'){
+  if(mode==='publish'||mode==='refresh-now'){
     fs.writeFileSync('candidate.html',result,{flag:'wx'});
     console.log('Encrypted snapshot verified. Ready to deploy.');
   }else console.log(mode==='check'?'Meta read and rendering checks passed. No publication.':'Existing key, configuration, covers and renderer verified. No Meta call or publication.');

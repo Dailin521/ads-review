@@ -5,11 +5,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'verify = offline checks, check = read Meta only, publish = update through yesterday'
+        description: 'verify = offline, check = read only, publish = through yesterday, refresh-now = include today (partial)'
         type: choice
         required: true
         default: verify
-        options: [verify, check, publish]
+        options: [verify, check, publish, refresh-now]
 concurrency:
   group: encrypted-report
   cancel-in-progress: false
@@ -50,7 +50,7 @@ jobs:
             exit 0
           fi
           node refresh.cjs
-          if [[ "$MODE" == publish ]]; then
+          if [[ "$MODE" == publish || "$MODE" == refresh-now ]]; then
             test -s candidate.html
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
