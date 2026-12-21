@@ -133,7 +133,8 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId}) 
   check(meta.currency === 'USD' && meta.timezone_name === 'Asia/Tokyo','Account currency or timezone mismatch');
   const scope = scopedAds(await api.list(account + '/ads',{
     fields:'id,name,effective_status,campaign{id,name},adset{id,name,promoted_object}',
-    effective_status:JSON.stringify(statuses)
+    // This edge rejects requests for deleted objects (1815001). Retain archived history.
+    effective_status:JSON.stringify(statuses.filter(status=>status!=='DELETED'))
   }),baseline,appId,start,end);
   const common = {level:'ad',time_range:JSON.stringify({since:start,until:end}),
     use_unified_attribution_setting:'true',action_report_time:'mixed'};
