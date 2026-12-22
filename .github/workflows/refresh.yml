@@ -1,15 +1,18 @@
 name: Refresh encrypted report
 on:
   schedule:
-    - cron: '0 2 * * *' # 10:00 in Asia/Shanghai
+    # UTC. Pre-start off the hour and wait for 10:00 Asia/Shanghai.
+    - cron: '47 1 * * *'
+    - cron: '0,11,41 2 * * *'
+    - cron: '16 4 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'verify = offline, check = read only, publish = through yesterday, refresh-now = include today (partial)'
+        description: 'ensure = fill missing daily report, verify = offline, check = read only, publish = force yesterday, refresh-now = include today'
         type: choice
         required: true
         default: verify
-        options: [verify, check, publish, refresh-now]
+        options: [verify, check, ensure, publish, refresh-now]
 concurrency:
   group: encrypted-report
   cancel-in-progress: false
@@ -18,18 +21,36 @@ jobs:
   refresh:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: write
       pages: write
     steps:
-      - name: Read trusted files at this revision
+      - name: Wait for the daily reporting time
+        if: github.event_name == 'schedule'
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+          target=$(date -u -d 'today 02:00' +%s)
+          delay=$((target - now))
+          if ((delay > 0 && delay <= 780)); then sleep "$delay"; fi
+          if ((delay > 780)); then
+            echo '::error::Outside the expected scheduling window.'
+            exit 1
+          fi
+      - name: Read trusted files and the latest encrypted page
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # A queued retry may refer to a revision before the preceding publication.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          echo "head=$head" >> "$GITHUB_OUTPUT"
           for item in .github/report/{model,meta,refresh}.cjs index.html; do
-            gh api "repos/$GITHUB_REPOSITORY/contents/$item?ref=$GITHUB_SHA" \
+            ref="$GITHUB_SHA"
+            if [[ "$item" == index.html ]]; then ref="$head"; fi
+            gh api "repos/$GITHUB_REPOSITORY/contents/$item?ref=$ref" \
               -H 'Accept: application/vnd.github.raw+json' > "${item##*/}"
           done
           node --check meta.cjs
@@ -38,19 +59,19 @@ jobs:
       - name: Validate settings and rebuild privately
         id: build
         env:
-          MODE: ${{ inputs.mode || 'publish' }}
+          MODE: ${{ github.event_name == 'schedule' && 'ensure' || inputs.mode }}
           REPORT_KEY: ${{ secrets.REPORT_KEY }}
           REPORT_LAYOUT: ${{ secrets.REPORT_LAYOUT }}
           REPORT_SETTINGS: ${{ secrets.REPORT_SETTINGS }}
           META_ADS_TOKEN: ${{ (inputs.mode != 'verify' && secrets.META_ADS_TOKEN) || '' }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == schedule && -z "$META_ADS_TOKEN" ]]; then
-            echo "::warning::Waiting for META_ADS_TOKEN. Skipping this schedule without publishing."
-            exit 0
+          if [[ "$MODE" != verify && -z "$META_ADS_TOKEN" ]]; then
+            echo "::error::Missing META_ADS_TOKEN. The previous report is unchanged."
+            exit 1
           fi
           node refresh.cjs
-          if [[ "$MODE" == publish || "$MODE" == refresh-now ]]; then
+          if [[ "$MODE" == publish || "$MODE" == refresh-now || "$MODE" == ensure ]]; then
             test -s candidate.html
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
@@ -58,10 +79,11 @@ jobs:
         if: steps.build.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_HEAD: ${{ steps.source.outputs.head }}
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
-          test "$(gh api "$api/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$SOURCE_HEAD"
           if ! cmp -s index.html candidate.html; then
             old_sha=$(git hash-object index.html)
             jq -n --arg sha "$old_sha" --rawfile page candidate.html \
@@ -80,7 +102,7 @@ jobs:
           check_live(){
             curl --fail --silent --show-error --max-time 25 "$url" --output live.html && cmp -s live.html candidate.html
           }
-          if check_live; then exit 0; fi
+          if check_live; then echo 'Live page verified.'; exit 0; fi
           gh api --method POST "$api/builds" --silent
           for attempt in {1..30}; do
             sleep 12

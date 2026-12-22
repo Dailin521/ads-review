@@ -38,7 +38,7 @@ const sum=(rows,k)=>rows.reduce((a,b)=>a+(b[k]??0),0);
 let stage='read the protected settings';
 async function main(){
   const mode=process.env.MODE||'verify';
-  ensure(['verify','check','publish','refresh-now'].includes(mode));
+  ensure(['verify','check','publish','refresh-now','ensure'].includes(mode));
   const cfg=unpack(process.env.REPORT_SETTINGS),layout=unpack(process.env.REPORT_LAYOUT);
   const key=Buffer.from(process.env.REPORT_KEY,'base64url');
   ensure(key.length===32&&cfg.baseline.ads.length>0);
@@ -50,6 +50,16 @@ async function main(){
     ensure(pictures.covers[pictures.reuse[ad.name]||ad.name]?.startsWith('data:image/webp;base64,'));
   }
   const through=old.period?.end||old.daily.map(r=>r.date).sort().at(-1);
+  // A completed day supersedes a partial snapshot of that same day, never vice versa.
+  const partial=mode==='check'||mode==='refresh-now';
+  const end=new Date(Date.now()+9*3600000-(partial?0:86400000)).toISOString().slice(0,10);
+  if(mode==='ensure'&&old.period?.start===cfg.start&&
+      (through>end||(through===end&&old.period.partial===false))){
+    // A prior job may have committed successfully but failed before Pages caught up.
+    fs.writeFileSync('candidate.html',current,{flag:'wx'});
+    console.log('Daily coverage verified. Reusing encrypted page without a Meta request.');
+    return;
+  }
   let report;
   if(mode==='verify'){
     // Exercise the new layout and the full authenticated round trip, without any publication.
@@ -58,8 +68,6 @@ async function main(){
     stage='read Meta Ads Insights';
     const token=process.env.META_ADS_TOKEN?.trim();
     if(!token){console.error('::error::Missing META_ADS_TOKEN. The existing page has not changed.');process.exitCode=1;return}
-    const partial=mode==='check'||mode==='refresh-now';
-    const end=new Date(Date.now()+9*3600000-(partial?0:86400000)).toISOString().slice(0,10);
     ensure(end>=cfg.start);
     let raw;
     try{
@@ -101,7 +109,7 @@ async function main(){
   const result=prev.html===html?current:seal(html,prev.shell,key);
   const proof=openPage(result,key,cfg.shellHash);
   ensure(proof.html===html&&proof.report.period.end===report.period.end);
-  if(mode==='publish'||mode==='refresh-now'){
+  if(mode==='publish'||mode==='refresh-now'||mode==='ensure'){
     fs.writeFileSync('candidate.html',result,{flag:'wx'});
     console.log('Encrypted snapshot verified. Ready to deploy.');
   }else console.log(mode==='check'?'Meta read and rendering checks passed. No publication.':'Existing key, configuration, covers and renderer verified. No Meta call or publication.');
