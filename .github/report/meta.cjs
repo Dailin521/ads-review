@@ -34,7 +34,7 @@ function metrics(row, name, asset = false) {
 function graphClient(token, version) {
   async function get(edge, query) {
     const url = new URL('https://graph.facebook.com/' + version + '/' + edge);
-    url.search = new URLSearchParams(query);
+    url.search = new URLSearchParams({locale:'en_US',...query});
     for (let attempt = 0; attempt < 4; attempt++) {
       let response, body;
       try {
@@ -53,12 +53,16 @@ function graphClient(token, version) {
         const category = edge.endsWith('/ads') ? 'inventory' : edge.endsWith('/insights')
           ? query.breakdowns === 'country' ? 'countries' : query.breakdowns === 'video_asset' ? 'formats'
           : query.breakdowns ? 'placements' : 'daily' : 'account';
-        const detail = String(body?.error?.message || '');
+        const detail = [body?.error?.message,body?.error?.error_user_title,body?.error?.error_user_msg].join(' ');
         const hint = ['ads_read','ads_management','business_management','access level','app review',
           'effective_status','promoted_object','action_report_time','action_attribution_windows',
           'use_unified_attribution_setting','time_range','breakdowns','inline_link_clicks','video_asset',
           'impression_device','platform_position','filtering','unsupported get request','permission',
-          'version','invalid parameter','too much data','appsecret_proof','development mode']
+          'version','invalid parameter','too much data','appsecret_proof','development mode',
+          'not authorized','not have access','access to','not granted','not been granted','ad account',
+          'disabled','restricted','two-factor','identity','security','verify','blocked','business verification',
+          'administrator','admin','developer','must be','requires','unavailable','not allowed','terms','policy',
+          'token','session','application','account owner','invalid user','missing','cannot access','not permitted']
           .filter(label=>detail.toLowerCase().includes(label));
         const num = n=>Number.isSafeInteger(n)&&n>=0&&n<100000000?n:'-';
         err.diagnostic = [category,num(response?.status),num(code),num(body?.error?.error_subcode),...hint].join(' ');
@@ -129,8 +133,6 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     && start <= end && Array.isArray(baseline?.ads), 'Invalid Meta report configuration');
   const account = 'act_' + accountId.replace(/^act_/,'');
   const api = graphClient(token,'v' + version.replace(/^v/,''));
-  const meta = await api.get(account,{fields:'currency,timezone_name'});
-  check(meta.currency === 'USD' && meta.timezone_name === 'Asia/Tokyo','Account currency or timezone mismatch');
   if (inspectGrant) {
     // Meta's debugger accepts the app developer's own user token. Never print its response.
     let info;
@@ -144,8 +146,14 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
         const days = (Math.min(...expiries)*1000-Date.now())/86400000;
         console.log('Read-only grant verified. Renewal window: '+(days<1?'today':days<7?'within a week':days<28?'within four weeks':'at least four weeks')+'.');
       } else console.log('Read-only grant verified. No fixed expiry reported.');
-    } else console.log('Grant expiry unavailable.');
+    } else console.log(info?.is_valid===false?'Grant is invalid.':'Grant expiry unavailable.');
+    try {
+      const accessible = await api.list('me/adaccounts',{fields:'id'});
+      console.log(accessible.some(a=>a.id===account)?'Target in accessible list.':'Target absent from accessible list.');
+    } catch { console.log('Account visibility check unavailable.'); }
   }
+  const meta = await api.get(account,{fields:'currency,timezone_name'});
+  check(meta.currency === 'USD' && meta.timezone_name === 'Asia/Tokyo','Account currency or timezone mismatch');
   const scope = scopedAds(await api.list(account + '/ads',{
     fields:'id,name,effective_status,campaign{id,name},adset{id,name,promoted_object}',
     // This edge rejects requests for deleted objects (1815001). Retain archived history.
