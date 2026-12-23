@@ -1,10 +1,5 @@
 name: Refresh encrypted report
 on:
-  schedule:
-    # UTC. Pre-start off the hour and wait for 10:00 Asia/Shanghai.
-    - cron: '47 1 * * *'
-    - cron: '0,11,41 2 * * *'
-    - cron: '16 4 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -26,18 +21,6 @@ jobs:
       contents: write
       pages: write
     steps:
-      - name: Wait for the daily reporting time
-        if: github.event_name == 'schedule'
-        run: |
-          set -euo pipefail
-          now=$(date -u +%s)
-          target=$(date -u -d 'today 02:00' +%s)
-          delay=$((target - now))
-          if ((delay > 0 && delay <= 780)); then sleep "$delay"; fi
-          if ((delay > 780)); then
-            echo '::error::Outside the expected scheduling window.'
-            exit 1
-          fi
       - name: Read trusted files and the latest encrypted page
         id: source
         env:
@@ -59,7 +42,7 @@ jobs:
       - name: Validate settings and rebuild privately
         id: build
         env:
-          MODE: ${{ github.event_name == 'schedule' && 'ensure' || inputs.mode }}
+          MODE: ${{ inputs.mode }}
           REPORT_KEY: ${{ secrets.REPORT_KEY }}
           REPORT_LAYOUT: ${{ secrets.REPORT_LAYOUT }}
           REPORT_SETTINGS: ${{ secrets.REPORT_SETTINGS }}
