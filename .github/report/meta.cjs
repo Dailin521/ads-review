@@ -62,7 +62,12 @@ function graphClient(token, version) {
           'not authorized','not have access','access to','not granted','not been granted','ad account',
           'disabled','restricted','two-factor','identity','security','verify','blocked','business verification',
           'administrator','admin','developer','must be','requires','unavailable','not allowed','terms','policy',
-          'token','session','application','account owner','invalid user','missing','cannot access','not permitted']
+          'token','session','application','account owner','invalid user','missing','cannot access','not permitted',
+          'locked','checkpoint','temporarily','ip address','allowlist','whitelist','business','app','user','access',
+          'consent','login','log in','authentication','authorized','data use','unusual','password','deactivated',
+          'confirm','prohibited','rate limit','violation','enforce','feature','request','api','unsupported',
+          '应用','访问','登录','授权','权限','广告','账号','账户','帐户','口令','用户','开发','认证','身份',
+          '验证','限制','停用','禁用','错误','密码','安全','异常','锁定','审核','暂时','受限','封锁','屏蔽','过期']
           .filter(label=>detail.toLowerCase().includes(label));
         const num = n=>Number.isSafeInteger(n)&&n>=0&&n<100000000?n:'-';
         err.diagnostic = [category,num(response?.status),num(code),num(body?.error?.error_subcode),...hint].join(' ');
@@ -137,7 +142,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     // Meta's debugger accepts the app developer's own user token. Never print its response.
     let info;
     try { info = (await api.get('debug_token',{input_token:token})).data; }
-    catch { /* Some token types cannot inspect themselves. */ }
+    catch (err) { if(err.diagnostic)console.log('Debugger result:',err.diagnostic); }
     if (info?.is_valid && Array.isArray(info.scopes)) {
       check(info.scopes.includes('ads_read') && !info.scopes.some(s=>s==='ads_management'||s==='business_management'),
         'Unexpected permission scope');
@@ -148,9 +153,13 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
       } else console.log('Read-only grant verified. No fixed expiry reported.');
     } else console.log(info?.is_valid===false?'Grant is invalid.':'Grant expiry unavailable.');
     try {
+      const permissions=await api.list('me/permissions',{fields:'permission,status'});
+      console.log(permissions.some(p=>p.permission==='ads_read'&&p.status==='granted')?'Read permission confirmed.':'Read permission not confirmed.');
+    } catch(err){ if(err.diagnostic)console.log('Permission check:',err.diagnostic); }
+    try {
       const accessible = await api.list('me/adaccounts',{fields:'id'});
       console.log(accessible.some(a=>a.id===account)?'Target in accessible list.':'Target absent from accessible list.');
-    } catch { console.log('Account visibility check unavailable.'); }
+    } catch(err) { console.log('Account visibility check unavailable.',err.diagnostic||''); }
   }
   const meta = await api.get(account,{fields:'currency,timezone_name'});
   check(meta.currency === 'USD' && meta.timezone_name === 'Asia/Tokyo','Account currency or timezone mismatch');
