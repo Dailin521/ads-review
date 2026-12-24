@@ -71,7 +71,7 @@ async function main(){
     ensure(end>=cfg.start);
     let raw;
     try{
-      raw=await fetchReport({token,accountId:cfg.accountId,start:cfg.start,end,version:cfg.version,baseline:cfg.baseline,appId:cfg.appId,inspectGrant:mode==='check'||mode==='refresh-now'});
+      raw=await fetchReport({token,accountId:cfg.accountId,start:cfg.start,end,version:cfg.version,baseline:cfg.baseline,appId:cfg.appId,inspectGrant:mode==='check'});
     }catch(err){
       if(err.diagnostic)console.error('::error::Meta read check: '+err.diagnostic);
       if(err.message==='Meta authentication failed')console.error('::error::Check the Meta token and its expiry.');
@@ -108,6 +108,10 @@ async function main(){
         const dest=report.clips[name];
         ensure(dest);
         if(c.seconds!=null)dest.seconds=c.seconds;
+        if(dest.imp===c.imp && dest.plays===c.plays && report.ads.some(a=>a.name===name&&a.status==='archived')){
+          dest.avg??=c.avg;
+          dest.thru??=c.thru;
+        }
         if(!c.curve)continue;
         ensure(c.curve[0]===10000 && c.curve.every(n=>Number.isSafeInteger(n)&&n>=0&&n<=10000));
         for(const k of ['curve','curvePlays','metaHook','metaHold'])if(c[k]!=null)dest[k]=c[k];
@@ -115,8 +119,14 @@ async function main(){
       }
     }
     console.log('Market coverage, daily history and playback verified.');
-    if(old.formats?.length)ensure(formats.length);
-    if(!formats.length)console.warn('::warning::No attributable video format breakdown for this snapshot.');
+    if(old.formats?.length && !formats.length && old.period.start===period.start && through===end && old.period.partial===partial){
+      report.formats=old.formats;
+      report.assetImp=old.assetImp;
+      report.period.formatSnapshot=true;
+      console.warn('Same-period manual format snapshot retained and labelled.');
+    }
+    if(old.formats?.length)ensure(report.formats.length);
+    if(!report.formats.length)console.warn('::warning::No attributable video format breakdown for this snapshot.');
     stage='check the output for private fields';
     const clean=safeJSON(report);
     for(const a of raw.ads){

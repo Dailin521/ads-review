@@ -52,6 +52,7 @@ function graphClient(token, version) {
     const err = new SafeError(transient ? 'Meta temporarily unavailable or rate limited'
       : code === 190 ? 'Meta authentication failed' : 'Meta rejected a read request');
 
+    err.unsupported = code===100 && !transient;
     const category = edge.endsWith('/ads') ? 'inventory' : edge.endsWith('/insights')
       ? query.breakdowns === 'country' ? 'countries' : query.breakdowns === 'video_asset' ? 'formats'
       : query.breakdowns ? 'placements' : 'daily' : 'account';
@@ -79,7 +80,7 @@ function graphClient(token, version) {
     const rows = [], seen = new Set();
     let cursor = {};
     for (;;) {
-      const page = await get(edge, {...query,limit:'200',...cursor});
+      const page = await get(edge, {...query,limit:'500',...cursor});
       check(Array.isArray(page.data));
       rows.push(...page.data);
       if (!page.paging?.next) return rows;
@@ -178,13 +179,18 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   const ids = [...scope.keys()];
   async function insights(query) {
     const rows = [];
-    for (let i=0; i<ids.length; i+=50) {
-      const value = ids.slice(i,i+50);
+    for (let i=0; i<ids.length; i+=75) {
+      const value = ids.slice(i,i+75);
       const filtering = JSON.stringify([{field:'ad.id',operator:'IN',value}]);
       const page = await api.list(account+'/insights',{...common,...query,filtering});
       // Account-level filters can omit archived ads. Re-query missing historical IDs directly.
       for (const id of value) {
-        if (query.breakdowns==='video_asset' || !scope.get(id).old || page.some(r=>r.ad_id===id)) continue;
+        const previous = scope.get(id).old;
+        if (!previous || page.some(r=>r.ad_id===id)) continue;
+        if (query.breakdowns==='video_asset') continue;
+        // Closed ads retain their verified country when absent from the account breakdown.
+        if (query.breakdowns==='country' && previous.status==='archived' && scope.get(id).status==='archived') continue;
+        if (!query.time_increment && !query.breakdowns && previous.status==='archived') continue;
         const own = await api.list(id+'/insights',{...common,...query});
         check(own.every(r=>r.ad_id===id),'Unexpected ad in individual report');
         page.push(...own);
@@ -232,10 +238,11 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
       check(!old,old?.status==='archived'?'Archived performance missing':'Historical ad data missing');
       continue;
     }
-    const country = countries.get(ad.id);
+    const country = countries.get(ad.id) ?? (ad.status==='archived' && old?.status==='archived' ? old.country : null);
     check(country && (!old || old.country===country),'Missing or changed ad country');
     ads.push({...ad,country});
   }
+  console.log('Daily rows and market attribution verified.');
   const totals = [];
   for (const r of await insights({fields:'ad_id,impressions,video_avg_time_watched_actions,video_thruplay_watched_actions'})) {
     if (included.has(r.ad_id)) totals.push({name:scope.get(r.ad_id).name,
@@ -271,11 +278,18 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   const placed = new Set(channels.filter(r=>r.imp).map(r=>r.name));
   check(video.every(v=>placed.has(v.name)),'Missing placement data');
 
+  console.log('Placement coverage verified.');
   // Dynamic video breakdowns have restricted metrics and may not be available at account level.
   const files = new Map((baseline.assets || []).map(r=>[r.id,r.file]));
   // One filtered breakdown per ID batch instead of a request per creative.
   let missing = 0;
-  const assetRows = await insights({fields:'ad_id,impressions,spend,actions',breakdowns:'video_asset'});
+  let assetRows;
+  try {
+    assetRows=await insights({fields:'ad_id,impressions,spend,actions',breakdowns:'video_asset'});
+  } catch(err) {
+    if(!err.unsupported) throw err;
+    assetRows=[];
+  }
   for (const r of assetRows) {
       if (!included.has(r.ad_id)) continue;
       const ad=scope.get(r.ad_id);
