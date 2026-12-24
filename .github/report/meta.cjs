@@ -32,50 +32,48 @@ function metrics(row, name, asset = false) {
 }
 
 function graphClient(token, version) {
+  let nextRequest = 0, requests = 0;
   async function get(edge, query) {
+    check(++requests <= 40, 'Read budget reached; no more requests');
+    if (Date.now() < nextRequest) await sleep(nextRequest - Date.now());
     const url = new URL('https://graph.facebook.com/' + version + '/' + edge);
     url.search = new URLSearchParams({locale:'en_US',...query});
-    for (let attempt = 0; attempt < 4; attempt++) {
-      let response, body;
-      try {
-        response = await fetch(url, {method:'GET', redirect:'error', signal:AbortSignal.timeout(45000),
-          headers:{Authorization:'Bearer ' + token}});
-        body = await response.json();
-      } catch { /* Deliberately discard diagnostic text. */ }
-      if (response?.ok && body && !body.error) return body;
-      const code = body?.error?.code;
-      const retry = !response || response.status === 429 || response.status >= 500 ||
-        body?.error?.is_transient || [1,2,4,17,32,613,80000,80004].includes(code);
-      if (!retry || attempt === 3) {
-        const err = new SafeError(retry ? 'Meta temporarily unavailable or rate limited'
-          : code === 190 ? 'Meta authentication failed' : 'Meta rejected a read request');
-        err.unsupported = code === 100 && !retry;
-        const category = edge.endsWith('/ads') ? 'inventory' : edge.endsWith('/insights')
-          ? query.breakdowns === 'country' ? 'countries' : query.breakdowns === 'video_asset' ? 'formats'
-          : query.breakdowns ? 'placements' : 'daily' : 'account';
-        const detail = [body?.error?.message,body?.error?.error_user_title,body?.error?.error_user_msg].join(' ');
-        const hint = ['ads_read','ads_management','business_management','access level','app review',
-          'effective_status','promoted_object','action_report_time','action_attribution_windows',
-          'use_unified_attribution_setting','time_range','breakdowns','inline_link_clicks','video_asset',
-          'impression_device','platform_position','filtering','unsupported get request','permission',
-          'version','invalid parameter','too much data','appsecret_proof','development mode',
-          'not authorized','not have access','access to','not granted','not been granted','ad account',
-          'disabled','restricted','two-factor','identity','security','verify','blocked','business verification',
-          'administrator','admin','developer','must be','requires','unavailable','not allowed','terms','policy',
-          'token','session','application','account owner','invalid user','missing','cannot access','not permitted',
-          'locked','checkpoint','temporarily','ip address','allowlist','whitelist','business','app','user','access',
-          'consent','login','log in','authentication','authorized','data use','unusual','password','deactivated',
-          'confirm','prohibited','rate limit','violation','enforce','feature','request','api','unsupported',
-          '应用','访问','登录','授权','权限','广告','账号','账户','帐户','口令','用户','开发','认证','身份',
-          '验证','限制','停用','禁用','错误','密码','安全','异常','锁定','审核','暂时','受限','封锁','屏蔽','过期']
-          .filter(label=>detail.toLowerCase().includes(label));
-        const num = n=>Number.isSafeInteger(n)&&n>=0&&n<100000000?n:'-';
-        err.diagnostic = [category,num(response?.status),num(code),num(body?.error?.error_subcode),...hint].join(' ');
-        throw err;
-      }
-      const seconds = Number(response?.headers?.get('retry-after')) || 0;
-      await sleep(Math.min(120,Math.max(seconds,2 ** (attempt+1))) * 1000);
-    }
+    let response, body;
+    try {
+      response = await fetch(url, {method:'GET', redirect:'error', signal:AbortSignal.timeout(45000),
+        headers:{Authorization:'Bearer ' + token}});
+      body = await response.json();
+    } catch { /* Deliberately discard diagnostic text. */ }
+    nextRequest = Date.now() + 3500;
+    if (response?.ok && body && !body.error) return body;
+    const code = body?.error?.code;
+    const transient = !response || response.status === 429 || response.status >= 500 ||
+      body?.error?.is_transient || [1,2,4,17,32,613,80000,80004].includes(code);
+    const err = new SafeError(transient ? 'Meta temporarily unavailable or rate limited'
+      : code === 190 ? 'Meta authentication failed' : 'Meta rejected a read request');
+
+    const category = edge.endsWith('/ads') ? 'inventory' : edge.endsWith('/insights')
+      ? query.breakdowns === 'country' ? 'countries' : query.breakdowns === 'video_asset' ? 'formats'
+      : query.breakdowns ? 'placements' : 'daily' : 'account';
+    const detail = [body?.error?.message,body?.error?.error_user_title,body?.error?.error_user_msg].join(' ');
+    const hint = ['ads_read','ads_management','business_management','access level','app review',
+      'effective_status','promoted_object','action_report_time','action_attribution_windows',
+      'use_unified_attribution_setting','time_range','breakdowns','inline_link_clicks','video_asset',
+      'impression_device','platform_position','filtering','unsupported get request','permission',
+      'version','invalid parameter','too much data','appsecret_proof','development mode',
+      'not authorized','not have access','access to','not granted','not been granted','ad account',
+      'disabled','restricted','two-factor','identity','security','verify','blocked','business verification',
+      'administrator','admin','developer','must be','requires','unavailable','not allowed','terms','policy',
+      'token','session','application','account owner','invalid user','missing','cannot access','not permitted',
+      'locked','checkpoint','temporarily','ip address','allowlist','whitelist','business','app','user','access',
+      'consent','login','log in','authentication','authorized','data use','unusual','password','deactivated',
+      'confirm','prohibited','rate limit','violation','enforce','feature','request','api','unsupported',
+      '应用','访问','登录','授权','权限','广告','账号','账户','帐户','口令','用户','开发','认证','身份',
+      '验证','限制','停用','禁用','错误','密码','安全','异常','锁定','审核','暂时','受限','封锁','屏蔽','过期']
+      .filter(label=>detail.toLowerCase().includes(label));
+    const num = n=>Number.isSafeInteger(n)&&n>=0&&n<100000000?n:'-';
+    err.diagnostic = [category,num(response?.status),num(code),num(body?.error?.error_subcode),...hint].join(' ');
+    throw err;
   }
   async function list(edge, query) {
     const rows = [], seen = new Set();
@@ -98,14 +96,24 @@ function graphClient(token, version) {
 
 function scopedAds(rows, baseline, appId, start, end) {
   const known = new Map(), series = new Set(), selected = new Map(), names = new Set();
-  const needed = new Set(baseline.ads.map(r=>r.name));
-  for (const ad of baseline.ads) {
+  const history = [...baseline.ads,...(baseline.approved || [])];
+  const needed = new Set(history.map(r=>r.name));
+  for (const ad of history) {
     const matches = rows.filter(r => ad.id ? r.id === ad.id :
       r.name === ad.name && r.adset?.name === ad.group && r.campaign?.name === ad.campaign);
     check(matches.length <= 1, 'Ambiguous baseline ad');
-    if (!matches.length) continue;
+    if (!matches.length) {
+      // The inventory edge can omit archived objects. Only allow IDs from the verified export.
+      if (ad.status==='archived' && validId(ad.id)) {
+        selected.set(ad.id,{...ad,old:ad});
+        names.add(ad.name);
+        needed.delete(ad.name);
+      }
+      continue;
+    }
     const r = matches[0];
     check(validId(r.campaign?.id) && !known.has(r.id), 'Missing baseline campaign identity');
+    check(r.name===ad.name && r.campaign.name===ad.campaign, 'Verified ad identity changed');
     known.set(r.id,ad);
     series.add(r.campaign.id);
   }
@@ -140,9 +148,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   const api = graphClient(token,'v' + version.replace(/^v/,''));
   if (inspectGrant) {
     // Meta's debugger accepts the app developer's own user token. Never print its response.
-    let info;
-    try { info = (await api.get('debug_token',{input_token:token})).data; }
-    catch (err) { if(err.diagnostic)console.log('Debugger result:',err.diagnostic); }
+    const info = (await api.get('debug_token',{input_token:token})).data;
     if (info?.is_valid && Array.isArray(info.scopes)) {
       check(info.scopes.includes('ads_read') && !info.scopes.some(s=>s==='ads_management'||s==='business_management'),
         'Unexpected permission scope');
@@ -151,15 +157,14 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
         const days = (Math.min(...expiries)*1000-Date.now())/86400000;
         console.log('Read-only grant verified. Renewal window: '+(days<1?'today':days<7?'within a week':days<28?'within four weeks':'at least four weeks')+'.');
       } else console.log('Read-only grant verified. No fixed expiry reported.');
-    } else console.log(info?.is_valid===false?'Grant is invalid.':'Grant expiry unavailable.');
-    try {
-      const permissions=await api.list('me/permissions',{fields:'permission,status'});
-      console.log(permissions.some(p=>p.permission==='ads_read'&&p.status==='granted')?'Read permission confirmed.':'Read permission not confirmed.');
-    } catch(err){ if(err.diagnostic)console.log('Permission check:',err.diagnostic); }
-    try {
-      const accessible = await api.list('me/adaccounts',{fields:'id'});
-      console.log(accessible.some(a=>a.id===account)?'Target in accessible list.':'Target absent from accessible list.');
-    } catch(err) { console.log('Account visibility check unavailable.',err.diagnostic||''); }
+    } else check(false,'Cannot verify read-only scope');
+    const permissions=await api.list('me/permissions',{fields:'permission,status'});
+    console.log(permissions.some(p=>p.permission==='ads_read'&&p.status==='granted')?'Read permission confirmed.':'Read permission not confirmed.');
+    check(permissions.some(p=>p.permission==='ads_read'&&p.status==='granted'),'Missing read grant');
+    const accessible = await api.list('me/adaccounts',{fields:'id'});
+    check(accessible.some(a=>a.id===account),'Target absent from accessible list');
+    console.log('Target in accessible list.');
+
   }
   const meta = await api.get(account,{fields:'currency,timezone_name'});
   check(meta.currency === 'USD' && meta.timezone_name === 'Asia/Tokyo','Account currency or timezone mismatch');
@@ -179,7 +184,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
       const page = await api.list(account+'/insights',{...common,...query,filtering});
       // Account-level filters can omit archived ads. Re-query missing historical IDs directly.
       for (const id of value) {
-        if (!scope.get(id).old || page.some(r=>r.ad_id===id)) continue;
+        if (query.breakdowns==='video_asset' || !scope.get(id).old || page.some(r=>r.ad_id===id)) continue;
         const own = await api.list(id+'/insights',{...common,...query});
         check(own.every(r=>r.ad_id===id),'Unexpected ad in individual report');
         page.push(...own);
@@ -198,7 +203,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   const fields = 'ad_id,impressions,spend,inline_link_clicks,actions';
   const daily = [], video = [], ads = [], channels = [], assets = [], geo = [];
   const days = new Set(), included = new Set(), countries = new Map();
-  for (const r of await insights({time_increment:'1', fields:[fields,'video_play_actions',
+  for (const r of await insights({time_increment:'1', fields:[fields,'video_play_actions','video_avg_time_watched_actions','video_thruplay_watched_actions',
     ...progress.map(p=>'video_p'+p+'_watched_actions')].join(',')})) {
     const name = scope.get(r.ad_id).name, date = r.date_start, key = r.ad_id + '/' + date;
     check(!days.has(key),'Duplicate daily ad row');
@@ -210,13 +215,15 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     if (m.imp) {
       const v = {name,date,imp:m.imp,plays:action(r.video_play_actions),v3:action(r.actions,'video_view')};
       for (const p of progress) v['p'+p] = action(r['video_p'+p+'_watched_actions']);
+      v.avg=action(r.video_avg_time_watched_actions);
+      v.thru=action(r.video_thruplay_watched_actions);
       video.push(v);
     }
   }
   check(daily.length && video.some(v=>v.plays != null), 'Missing ad or video metrics');
   for (const r of await insights({fields:'ad_id,impressions,spend',breakdowns:'country'})) {
     if (!included.has(r.ad_id)) continue;
-    check(['BR','PH'].includes(r.country) && !countries.has(r.ad_id),'Unsupported or ambiguous ad country');
+    check(['BR','PH','CA'].includes(r.country) && !countries.has(r.ad_id),'Unsupported or ambiguous ad country');
     countries.set(r.ad_id,r.country);
     geo.push({imp:amount(r.impressions),spend:amount(r.spend,true)});
   }
@@ -228,6 +235,11 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     const country = countries.get(ad.id);
     check(country && (!old || old.country===country),'Missing or changed ad country');
     ads.push({...ad,country});
+  }
+  const totals = [];
+  for (const r of await insights({fields:'ad_id,impressions,video_avg_time_watched_actions,video_thruplay_watched_actions'})) {
+    if (included.has(r.ad_id)) totals.push({name:scope.get(r.ad_id).name,
+      avg:action(r.video_avg_time_watched_actions),thru:action(r.video_thruplay_watched_actions)});
   }
   const dimensions = new Set();
   const placements = {
@@ -241,7 +253,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     rewarded_video:'激励视频',classic:'原生、横幅和插屏',threads_feed:'Threads 动态',
     whatsapp_status:'状态',notification:'通知',facebook_notifications:'通知'
   };
-  const platforms = {facebook:'Facebook',instagram:'Instagram',audience_network:'Audience Network',
+  const platforms = {unknown:'未分类',uncategorized:'未分类',facebook:'Facebook',instagram:'Instagram',audience_network:'Audience Network',
     messenger:'Messenger',threads:'Threads',whatsapp:'WhatsApp'};
   for (const r of await insights({fields,breakdowns:'publisher_platform,platform_position,impression_device'})) {
     check(included.has(r.ad_id) && r.publisher_platform && r.platform_position && r.impression_device,
@@ -261,19 +273,12 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
 
   // Dynamic video breakdowns have restricted metrics and may not be available at account level.
   const files = new Map((baseline.assets || []).map(r=>[r.id,r.file]));
+  // One filtered breakdown per ID batch instead of a request per creative.
   let missing = 0;
-  for (const ad of ads) {
-    let rows;
-    try {
-      rows = await api.list(ad.id+'/insights',{...common,fields:'impressions,spend,actions',breakdowns:'video_asset'});
-    } catch (e) {
-      if (!e.unsupported) throw e;
-      missing++;
-      continue;
-    }
-    if (!rows.length) missing++;
-    for (const r of rows) {
-      check(r.date_start===start && r.date_stop===end,'Unexpected asset range');
+  const assetRows = await insights({fields:'ad_id,impressions,spend,actions',breakdowns:'video_asset'});
+  for (const r of assetRows) {
+      if (!included.has(r.ad_id)) continue;
+      const ad=scope.get(r.ad_id);
       const obj = r.video_asset;
       const id = typeof obj === 'string' ? obj : obj?.video_id || obj?.id;
       const file = files.get(id) || obj?.video_name || obj?.name || obj?.title;
@@ -284,7 +289,6 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
         continue;
       }
       assets.push({...metrics(r,ad.name,true),id,file:'cover_'+ratio+'.mp4'});
-    }
   }
   if (missing || !assets.length) console.warn('Video format breakdown unavailable or partial. Unidentified assets excluded.');
   const sum = (rows,key) => rows.reduce((n,r)=>n+r[key],0);
@@ -293,7 +297,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     const rows = key==='Channels' ? channels : key==='Geo' ? geo : daily;
     return {key,imp:sum(rows,'imp'),spend:+sum(rows,'spend').toFixed(6)};
   });
-  return {ads,daily,video,channels,assets,sources,period:{start,end}};
+  return {ads,daily,video,totals,channels,assets,sources,period:{start,end}};
 }
 
 async function fetchReport(options) {

@@ -25,9 +25,9 @@ function prepare(src,base,series,key,period) {
   const neutralId=(kind,label)=>crypto.createHmac('sha256',key).update('label/'+kind+'/'+label).digest('hex').slice(0,6).toUpperCase();
   for(const a of src.ads){
     if(alias.has(a.name))continue;
-    assert(['BR','PH'].includes(a.country)&&a.name&&a.campaign);
+    assert(['BR','PH','CA'].includes(a.country)&&a.name&&a.campaign);
     assert(['active','inactive','archived','not_delivering'].includes(a.status));
-    const code=neutralId('ad',a.name),name=a.country+'-'+code,market=a.country==='BR'?'巴西':'菲律宾';
+    const code=neutralId('ad',a.name),name=a.country+'-'+code,market={BR:'巴西',PH:'菲律宾',CA:'加拿大'}[a.country];
     const campaign=knownCampaigns.get(a.campaign)||market+' · 系列 '+neutralId('campaign',a.campaign);
     assert(campaign.startsWith(market+' · '));
     alias.set(a.name,name);
@@ -44,7 +44,7 @@ function prepare(src,base,series,key,period) {
   };
   const fields=['spend','imp','clicks','inst'];
   const daily=src.daily.map(r=>({...dayRow(r),...nums(r,fields)}));
-  const video=src.video.map(r=>({...dayRow(r),...nums(r,['imp','plays','v3','p25','p50','p75','p95','p100'])}));
+  const video=src.video.map(r=>({...dayRow(r),...(src.totals?nums(r,['avg','thru']):{}),...nums(r,['imp','plays','v3','p25','p50','p75','p95','p100'])}));
   function aggregate(input, dimensions) {
     const out=new Map();
     for(const r of input) {
@@ -57,7 +57,7 @@ function prepare(src,base,series,key,period) {
     return [...out.values()];
   }
   const channels=aggregate(src.channels,r=>{
-    assert(['Facebook','Instagram','Audience Network','Threads','WhatsApp','Messenger'].includes(r.platform));
+    assert(['Facebook','Instagram','Audience Network','Threads','WhatsApp','Messenger','未分类'].includes(r.platform));
     assert(/^[a-zA-Z_0-9\u4e00-\u9fff 、()（）·-]{1,80}$/.test(r.placement));
     return {platform:r.platform,placement:r.placement};
   });
@@ -74,6 +74,25 @@ function prepare(src,base,series,key,period) {
   assert(ads.slice(0,base.ads.length).every(a=>daily.some(d=>d.name===a.name)),'Lost historical performance');
   const assetImp=source('Assets').imp;
   assert(Number.isSafeInteger(assetImp)&&assetImp>=total(formats,'imp'));
-  return {ads,daily,video,channels,formats,period,assetImp};
+  const result={ads,daily,video,channels,formats,period,assetImp};
+  if(src.totals){
+    const totals=new Map(src.totals.map(r=>[nameOf(r),r]));
+    assert(totals.size===src.totals.length);
+    result.clips={};
+    for(const {name} of ads){
+      const parts=video.filter(v=>v.name===name);
+      const clip={};
+      for(const field of ['imp','plays','v3','p25','p50','p75','p95','p100']){
+        clip[field]=parts.some(r=>r[field]!=null)?total(parts,field):null;
+      }
+      const extra=totals.get(name);
+      clip.avg=extra?.avg??null;
+      clip.thru=extra?.thru??null;
+      assert([clip.avg,clip.thru].every(n=>n===null||(Number.isSafeInteger(n)&&n>=0)));
+      result.clips[name]=clip;
+    }
+  }
+  return result;
 }
 module.exports={prepare};
+

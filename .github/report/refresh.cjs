@@ -71,7 +71,7 @@ async function main(){
     ensure(end>=cfg.start);
     let raw;
     try{
-      raw=await fetchReport({token,accountId:cfg.accountId,start:cfg.start,end,version:cfg.version,baseline:cfg.baseline,appId:cfg.appId,inspectGrant:mode==='check'});
+      raw=await fetchReport({token,accountId:cfg.accountId,start:cfg.start,end,version:cfg.version,baseline:cfg.baseline,appId:cfg.appId,inspectGrant:mode==='check'||mode==='refresh-now'});
     }catch(err){
       if(err.diagnostic)console.error('::error::Meta read check: '+err.diagnostic);
       if(err.message==='Meta authentication failed')console.error('::error::Check the Meta token and its expiry.');
@@ -94,6 +94,28 @@ async function main(){
     for(const date of new Set(old.daily.filter(r=>r.imp>0).map(r=>r.date))){
       ensure(daily.some(r=>r.date===date&&r.imp>0));
     }
+    const keys=new Set(daily.map(r=>r.name+'/'+r.date));
+    ensure(old.daily.every(r=>!r.imp||keys.has(r.name+'/'+r.date)));
+    stage='verify market coverage and playback data';
+    for(const market of new Set(old.ads.map(a=>a.country))){
+      const names=new Set(report.ads.filter(a=>a.country===market).map(a=>a.name));
+      ensure(names.size&&daily.some(r=>names.has(r.name)&&r.imp>0));
+    }
+    ensure(Object.values(report.clips).some(c=>c.avg!=null&&c.thru!=null));
+    // Retain only separate, explicitly dated panel observations from this same period.
+    if(old.period.start===period.start && through===end && old.period.partial===partial){
+      for(const [name,c] of Object.entries(old.clips||{})){
+        const dest=report.clips[name];
+        ensure(dest);
+        if(c.seconds!=null)dest.seconds=c.seconds;
+        if(!c.curve)continue;
+        ensure(c.curve[0]===10000 && c.curve.every(n=>Number.isSafeInteger(n)&&n>=0&&n<=10000));
+        for(const k of ['curve','curvePlays','metaHook','metaHold'])if(c[k]!=null)dest[k]=c[k];
+        dest.panelSnapshot=true;
+      }
+    }
+    console.log('Market coverage, daily history and playback verified.');
+    if(old.formats?.length)ensure(formats.length);
     if(!formats.length)console.warn('::warning::No attributable video format breakdown for this snapshot.');
     stage='check the output for private fields';
     const clean=safeJSON(report);
