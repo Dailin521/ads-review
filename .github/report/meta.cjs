@@ -121,13 +121,23 @@ function scopedAds(rows, baseline, appId, start, end) {
     known.set(r.id,ad);
     series.add(r.campaign.id);
   }
+  // Learn only from verified historical IDs. Never infer from a naming prefix.
+  const anchors=rows.filter(r=>known.has(r.id)&&validId(r.adset?.promoted_object?.application_id));
+  const apps=new Set(anchors.map(r=>r.adset.promoted_object.application_id));
+  if(!appId && apps.size===1 && new Set(anchors.map(r=>r.campaign.id)).size>=2) appId=anchors[0].adset.promoted_object.application_id;
+  const reviewed=new Set((baseline.reviewed||[]).map(a=>a.name));
+  let extra=0,manual=0;
   for (const r of rows) {
     const old = known.get(r.id), game = r.adset?.promoted_object?.application_id;
     if (appId && game && String(game) !== appId) {
       check(!old, 'Application differs from baseline');
       continue;
     }
-    if (!old && !series.has(r.campaign?.id) && !(appId && String(game) === appId)) continue;
+    if (!old && !series.has(r.campaign?.id)) {
+      if(appId && String(game)===appId) extra++;
+      else if(reviewed.has(r.name)) manual++;
+      else continue;
+    }
     check(validId(r.id) && validId(r.campaign?.id) && statuses.includes(r.effective_status));
     check([r.name,r.campaign.name,r.adset?.name].every(s=>typeof s==='string' && s.trim() && !/[<>\x00-\x1f]/.test(s)),
       'Invalid ad labels');
@@ -141,6 +151,7 @@ function scopedAds(rows, baseline, appId, start, end) {
     if (old) needed.delete(old.name);
   }
   check(selected.size && !needed.size,'Baseline ads missing, including archived ads');
+  console.log('New series by verified application: '+extra+'; by reviewed name: '+manual);
   return selected;
 }
 
@@ -269,6 +280,9 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     const country = countries.get(ad.id) ?? (ad.status==='archived' && old?.status==='archived' ? old.country : null);
     check(country && (!old || old.country===country),'Missing or changed ad country');
     ads.push({...ad,country});
+  }
+  for(const item of baseline.reviewed||[]){
+    check(ads.some(a=>a.name===item.name&&a.country===item.country),'Missing reviewed creative or unexpected country');
   }
   console.log('Daily rows and market attribution verified.');
   const totals = [];

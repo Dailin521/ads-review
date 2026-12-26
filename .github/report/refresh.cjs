@@ -82,6 +82,12 @@ async function main(){
     const period={start:cfg.start,end,partial};
     stage='validate mapping and aggregated totals';
     report=prepare(raw,cfg.baseline,cfg.series,key,period);
+    for(const item of cfg.baseline.reviewed||[]){
+      ensure(report.ads.some(a=>a.name===item.alias&&a.country===item.country&&!a.unverified));
+      ensure(/^data:image\/webp;base64,[a-zA-Z0-9+/=]+$/.test(item.cover));
+      pictures.covers[item.alias]=item.cover;
+      report.clips[item.alias].seconds=44;
+    }
     stage='reconcile daily and video totals';
     const {daily,video,channels,formats}=report;
     ensure(daily.length&&sum(daily,'imp')>0&&sum(daily,'inst')>0&&sum(daily,'clicks')>0);
