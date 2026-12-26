@@ -45,6 +45,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           REPORT_KEY: ${{ secrets.REPORT_KEY }}
           REPORT_LAYOUT: ${{ secrets.REPORT_LAYOUT }}
+          REPORT_ASSET_PAIRS: ${{ secrets.REPORT_ASSET_PAIRS }}
           REPORT_SETTINGS: ${{ secrets.REPORT_SETTINGS }}
           META_ADS_TOKEN: ${{ (inputs.mode != 'verify' && secrets.META_ADS_TOKEN) || '' }}
         run: |

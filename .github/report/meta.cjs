@@ -114,7 +114,10 @@ function scopedAds(rows, baseline, appId, start, end) {
     }
     const r = matches[0];
     check(validId(r.campaign?.id) && !known.has(r.id), 'Missing baseline campaign identity');
-    check(r.name===ad.name && r.campaign.name===ad.campaign, 'Verified ad identity changed');
+    // Keep the verified labels as report keys. A rename needs independent video evidence below.
+    if (r.name!==ad.name || r.campaign.name!==ad.campaign) {
+      check(validId(ad.id) && ad.id===r.id,'Unverified ad rename');
+    }
     known.set(r.id,ad);
     series.add(r.campaign.id);
   }
@@ -128,18 +131,31 @@ function scopedAds(rows, baseline, appId, start, end) {
     check(validId(r.id) && validId(r.campaign?.id) && statuses.includes(r.effective_status));
     check([r.name,r.campaign.name,r.adset?.name].every(s=>typeof s==='string' && s.trim() && !/[<>\x00-\x1f]/.test(s)),
       'Invalid ad labels');
-    check(!selected.has(r.id) && !names.has(r.name), 'Duplicate ad name or ID');
-    names.add(r.name);
+    const name=old?.name || r.name;
+    check(!selected.has(r.id) && !names.has(name), 'Duplicate ad name or ID');
+    names.add(name);
     const s = r.effective_status;
     const status = ['ARCHIVED','DELETED'].includes(s) ? 'archived' : s === 'ACTIVE' ? 'active'
       : s.endsWith('PAUSED') ? 'inactive' : 'not_delivering';
-    selected.set(r.id,{id:r.id,name:r.name,group:r.adset.name,campaign:r.campaign.name,status,old});
+    selected.set(r.id,{id:r.id,name,group:old?.group||r.adset.name,campaign:old?.campaign||r.campaign.name,status,old});
     if (old) needed.delete(old.name);
   }
   check(selected.size && !needed.size,'Baseline ads missing, including archived ads');
   return selected;
 }
 
+function verifyRenames(changed,assets,pairs) {
+  for(const ad of changed){
+    const allowed=pairs[ad.id];
+    check(Array.isArray(allowed)&&allowed.length,'No verified video references for renamed ad');
+    const rows=assets.filter(r=>r.ad_id===ad.id && +r.impressions>0);
+    check(rows.length>0,'No video rows for renamed ad');
+    for(const {video_asset:v} of rows){
+      const id=typeof v==='string'?v:v?.video_id||v?.id;
+      check(validId(id)&&allowed.includes(id),'Renamed ad has an unverified video');
+    }
+  }
+}
 async function read({token,accountId,start,end,version='v27.0',baseline,appId,inspectGrant}) {
   check(typeof token === 'string' && token && !/\s/.test(token) &&
     typeof accountId === 'string' && /^(act_)?\d+$/.test(accountId) &&
@@ -169,11 +185,17 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   }
   const meta = await api.get(account,{fields:'currency,timezone_name'});
   check(meta.currency === 'USD' && meta.timezone_name === 'Asia/Tokyo','Account currency or timezone mismatch');
-  const scope = scopedAds(await api.list(account + '/ads',{
+  const inventory = await api.list(account + '/ads',{
     fields:'id,name,effective_status,campaign{id,name},adset{id,name,promoted_object}',
     // This edge rejects requests for deleted objects (1815001). Retain archived history.
     effective_status:JSON.stringify(statuses.filter(status=>status!=='DELETED'))
-  }),baseline,appId,start,end);
+  });
+  const scope = scopedAds(inventory,baseline,appId,start,end);
+  const changed=inventory.filter(r=>{
+    const old=scope.get(r.id)?.old;
+    return old && (r.name!==old.name || r.campaign.name!==old.campaign);
+  });
+  if(changed.length)console.log('Label changes requiring asset verification: '+changed.length);
   const common = {level:'ad',time_range:JSON.stringify({since:start,until:end}),
     use_unified_attribution_setting:'true',action_report_time:'mixed'};
   const ids = [...scope.keys()];
@@ -289,6 +311,11 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   } catch(err) {
     if(!err.unsupported) throw err;
     assetRows=[];
+  }
+  if(changed.length){
+    const pairs=JSON.parse(process.env.REPORT_ASSET_PAIRS||'{}');
+    verifyRenames(changed,assetRows,pairs);
+    console.log('Ad IDs, markets and video identities verified after label changes.');
   }
   for (const r of assetRows) {
       if (!included.has(r.ad_id)) continue;
