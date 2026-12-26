@@ -112,7 +112,7 @@ async function main(){
           dest.avg??=c.avg;
           dest.thru??=c.thru;
         }
-        if(!c.curve)continue;
+        if(!c.curve||report.ads.some(a=>a.name===name&&a.unverified))continue;
         ensure(c.curve[0]===10000 && c.curve.every(n=>Number.isSafeInteger(n)&&n>=0&&n<=10000));
         for(const k of ['curve','curvePlays','metaHook','metaHold'])if(c[k]!=null)dest[k]=c[k];
         dest.panelSnapshot=true;

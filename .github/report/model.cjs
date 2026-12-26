@@ -34,6 +34,8 @@ function prepare(src,base,series,key,period) {
     ads.push({name,country:a.country,status:a.status,campaign,title:'广告 '+code});
   }
   assert.equal(new Set(alias.values()).size,src.ads.length);
+  const pending=new Set(src.ads.filter(a=>a.unverified===true).map(a=>alias.get(a.name)));
+  for(const ad of ads)if(pending.has(ad.name))ad.unverified=true;
   const nameOf=r=>{assert(alias.has(r.name));return alias.get(r.name)};
   const nums=(r,fields)=>Object.fromEntries(fields.map(k=>{
     assert(Number.isFinite(r[k])||r[k]===null);return [k,r[k]];

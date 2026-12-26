@@ -144,17 +144,23 @@ function scopedAds(rows, baseline, appId, start, end) {
   return selected;
 }
 
-function verifyRenames(changed,assets,pairs) {
+function verifyRenames(changed,assets,pairs,ads) {
+  let pending=0;
   for(const ad of changed){
     const allowed=pairs[ad.id];
-    check(Array.isArray(allowed)&&allowed.length,'No verified video references for renamed ad');
     const rows=assets.filter(r=>r.ad_id===ad.id && +r.impressions>0);
-    check(rows.length>0,'No video rows for renamed ad');
-    for(const {video_asset:v} of rows){
-      const id=typeof v==='string'?v:v?.video_id||v?.id;
-      check(validId(id)&&allowed.includes(id),'Renamed ad has an unverified video');
+    const verified=Array.isArray(allowed)&&rows.length&&rows.every(({video_asset:v})=>{
+      const ids=typeof v==='string'?[v]:[v?.id,v?.video_id];
+      return ids.some(id=>validId(id)&&allowed.includes(id));
+    });
+    const record=ads.find(a=>a.id===ad.id);
+    check(record,'Renamed ad absent from daily data');
+    if(!verified){
+      record.unverified=true;
+      pending++;
     }
   }
+  console.log('Renamed ads held out of creative rankings: '+pending);
 }
 async function read({token,accountId,start,end,version='v27.0',baseline,appId,inspectGrant}) {
   check(typeof token === 'string' && token && !/\s/.test(token) &&
@@ -314,8 +320,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   }
   if(changed.length){
     const pairs=JSON.parse(process.env.REPORT_ASSET_PAIRS||'{}');
-    verifyRenames(changed,assetRows,pairs);
-    console.log('Ad IDs, markets and video identities verified after label changes.');
+    verifyRenames(changed,assetRows,pairs,ads);
   }
   for (const r of assetRows) {
       if (!included.has(r.ad_id)) continue;
