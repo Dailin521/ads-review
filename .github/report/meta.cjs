@@ -141,8 +141,10 @@ function scopedAds(rows, baseline, appId, start, end) {
     check(validId(r.id) && validId(r.campaign?.id) && statuses.includes(r.effective_status));
     check([r.name,r.campaign.name,r.adset?.name].every(s=>typeof s==='string' && s.trim() && !/[<>\x00-\x1f]/.test(s)),
       'Invalid ad labels');
-    const name=old?.name || r.name;
-    check(!selected.has(r.id) && !names.has(name), 'Duplicate ad name or ID');
+    // Historical and reviewed names have stable dashboard aliases. New IDs may share or change labels.
+    const name=old?.name || (reviewed.has(r.name)?r.name:'ad-id/'+r.id);
+    check(!selected.has(r.id),'Duplicate ad ID');
+    check(!names.has(name),'Ambiguous reviewed or historical name');
     names.add(name);
     const s = r.effective_status;
     const status = ['ARCHIVED','DELETED'].includes(s) ? 'archived' : s === 'ACTIVE' ? 'active'
@@ -216,6 +218,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   const common = {level:'ad',time_range:JSON.stringify({since:start,until:end}),
     use_unified_attribution_setting:'true',action_report_time:'mixed'};
   const ids = [...scope.keys()];
+  console.log('Scoped inventory size: '+ids.length);
   async function insights(query) {
     const rows = [];
     for (let i=0; i<ids.length; i+=75) {
