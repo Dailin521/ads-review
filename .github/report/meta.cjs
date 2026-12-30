@@ -219,10 +219,10 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     use_unified_attribution_setting:'true',action_report_time:'mixed'};
   const ids = [...scope.keys()];
   console.log('Scoped inventory size: '+ids.length);
-  async function insights(query) {
+  async function insights(query, reportIds=ids) {
     const rows = [];
-    for (let i=0; i<ids.length; i+=75) {
-      const value = ids.slice(i,i+75);
+    for (let i=0; i<reportIds.length; i+=75) {
+      const value = reportIds.slice(i,i+75);
       const filtering = JSON.stringify([{field:'ad.id',operator:'IN',value}]);
       const page = await api.list(account+'/insights',{...common,...query,filtering});
       // Account-level filters can omit archived ads. Re-query missing historical IDs directly.
@@ -307,19 +307,29 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   };
   const platforms = {unknown:'未分类',uncategorized:'未分类',facebook:'Facebook',instagram:'Instagram',audience_network:'Audience Network',
     messenger:'Messenger',threads:'Threads',whatsapp:'WhatsApp'};
-  for (const r of await insights({fields,breakdowns:'publisher_platform,platform_position,impression_device'})) {
-    check(included.has(r.ad_id) && r.publisher_platform && r.platform_position && r.impression_device,
-      'Incomplete placement breakdown');
-    check(Object.hasOwn(platforms,r.publisher_platform) &&
-      [r.platform_position,r.impression_device].every(s=>typeof s==='string' && /^[a-zA-Z0-9_ -]{1,80}$/.test(s)),
-      'Unknown placement or device');
-    const dim = [r.ad_id,r.publisher_platform,r.platform_position,r.impression_device].join('/');
-    check(!dimensions.has(dim),'Duplicate placement row');
-    dimensions.add(dim);
-    channels.push({...metrics(r,scope.get(r.ad_id).name), platform:platforms[r.publisher_platform],
-      placement:Object.hasOwn(placements,r.platform_position) ? placements[r.platform_position]
-        : r.platform_position.replaceAll('_',' '),device:r.impression_device});
+  // Freeze the cohort at the daily read. Other ads can start delivering between queries.
+  const cohort = ids.filter(id=>included.has(id));
+  const breakdowns = 'publisher_platform,platform_position,impression_device';
+  let incomplete = 0;
+  for (const r of await insights({fields,breakdowns},cohort)) {
+    check(included.has(r.ad_id),'Placement outside daily cohort');
+    const dim = [r.ad_id,r.publisher_platform,r.platform_position,r.impression_device];
+    const missing = v => v == null || v === '';
+    check(dim.slice(1).every(v=>missing(v) || (typeof v==='string' && /^[a-zA-Z0-9_ -]{1,80}$/.test(v))),
+      'Invalid placement or device');
+    const platform = missing(r.publisher_platform) ? 'unknown' : r.publisher_platform;
+    check(Object.hasOwn(platforms,platform),'Unknown publisher platform');
+    const key = JSON.stringify(dim.map(v=>missing(v)?null:v));
+    check(!dimensions.has(key),'Duplicate placement row');
+    dimensions.add(key);
+    // Keep the actual counts even if Meta didn't attribute a dimension.
+    if (dim.slice(1).some(missing)) incomplete++;
+    const position = r.platform_position;
+    channels.push({...metrics(r,scope.get(r.ad_id).name), platform:platforms[platform],
+      placement:missing(position) ? '未分类' : Object.hasOwn(placements,position) ? placements[position]
+        : position.replaceAll('_',' '),device:missing(r.impression_device)?'unknown':r.impression_device});
   }
+  if (incomplete) console.warn('Placement rows with unspecified dimensions: '+incomplete);
   const placed = new Set(channels.filter(r=>r.imp).map(r=>r.name));
   check(video.every(v=>placed.has(v.name)),'Missing placement data');
 
