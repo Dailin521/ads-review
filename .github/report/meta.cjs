@@ -249,7 +249,7 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     return rows;
   }
   const fields = 'ad_id,impressions,spend,inline_link_clicks,actions';
-  const daily = [], video = [], ads = [], channels = [], assets = [], geo = [];
+  const allDaily = [], allVideo = [], ads = [], channels = [], assets = [], geo = [];
   const days = new Set(), included = new Set(), countries = new Map();
   for (const r of await insights({time_increment:'1', fields:[fields,'video_play_actions','video_avg_time_watched_actions','video_thruplay_watched_actions',
     ...progress.map(p=>'video_p'+p+'_watched_actions')].join(',')})) {
@@ -259,22 +259,39 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     const m = metrics(r,name);
     if (!m.imp && !m.spend && !m.clicks && m.inst == null) continue;
     included.add(r.ad_id);
-    daily.push({date,...m});
+    allDaily.push({date,...m});
     if (m.imp) {
       const v = {name,date,imp:m.imp,plays:action(r.video_play_actions),v3:action(r.actions,'video_view')};
       for (const p of progress) v['p'+p] = action(r['video_p'+p+'_watched_actions']);
       v.avg=action(r.video_avg_time_watched_actions);
       v.thru=action(r.video_thruplay_watched_actions);
-      video.push(v);
+      allVideo.push(v);
     }
   }
-  check(daily.length && video.some(v=>v.plays != null), 'Missing ad or video metrics');
-  for (const r of await insights({fields:'ad_id,impressions,spend',breakdowns:'country'})) {
+  // New campaigns for the same app may run outside the three report markets.
+  // Establish the country from delivery, never from an ad label or its largest share.
+  const markets = new Set(['BR','PH','CA']), outside = new Set();
+  for (const r of await insights({fields,breakdowns:'country'})) {
     if (!included.has(r.ad_id)) continue;
-    check(['BR','PH','CA'].includes(r.country) && !countries.has(r.ad_id),'Unsupported or ambiguous ad country');
+    const m = metrics(r,scope.get(r.ad_id).name);
+    if (!m.imp && !m.spend && !m.clicks && !m.inst) continue;
+    check(typeof r.country==='string' && /^[A-Z]{2}$/.test(r.country) && r.country!=='XX','Unattributed country in active delivery');
+    check(!countries.has(r.ad_id),countries.get(r.ad_id)===r.country?'Duplicate country row':'Multiple delivery countries for one ad');
     countries.set(r.ad_id,r.country);
-    geo.push({imp:amount(r.impressions),spend:amount(r.spend,true)});
+    if (markets.has(r.country)) geo.push({imp:m.imp,spend:m.spend});
+    else {
+      const item = scope.get(r.ad_id);
+      check(!item.old,'Previously verified ad outside report markets');
+      outside.add(item.name);
+    }
   }
+  if (outside.size) {
+    for (const id of included) if (outside.has(scope.get(id).name)) included.delete(id);
+    console.log('New ads outside report markets excluded: '+outside.size);
+  }
+  const daily = allDaily.filter(r=>!outside.has(r.name));
+  const video = allVideo.filter(r=>!outside.has(r.name));
+  check(daily.length && video.some(v=>v.plays != null), 'Missing ad or video metrics');
   for (const {old,...ad} of scope.values()) {
     if (!included.has(ad.id)) {
       check(!old,old?.status==='archived'?'Archived performance missing':'Historical ad data missing');
