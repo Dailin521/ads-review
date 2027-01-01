@@ -34,7 +34,7 @@ function metrics(row, name, asset = false) {
 function graphClient(token, version) {
   let nextRequest = 0, requests = 0;
   async function get(edge, query) {
-    check(++requests <= 40, 'Read budget reached; no more requests');
+    check(++requests <= 40, 'Read budget reached at '+(query.time_increment?'daily':query.breakdowns||'summary')+'; no more requests');
     if (Date.now() < nextRequest) await sleep(nextRequest - Date.now());
     const url = new URL('https://graph.facebook.com/' + version + '/' + edge);
     url.search = new URLSearchParams({locale:'en_US',...query});
@@ -221,21 +221,64 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   console.log('Scoped inventory size: '+ids.length);
   async function insights(query, reportIds=ids) {
     const rows = [];
+    const kind = query.time_increment ? 'daily' : query.breakdowns || 'playback';
+    const windows = [];
+    // Bound the daily table by calendar month. Never sum averages from separate windows.
+    if (query.time_increment) {
+      for (let since=start; since<=end;) {
+        const date = new Date(since);
+        date.setUTCMonth(date.getUTCMonth()+1,1);
+        const last = new Date(date.getTime()-86400000).toISOString().slice(0,10);
+        windows.push({since,until:last<end?last:end});
+        since=date.toISOString().slice(0,10);
+      }
+    } else windows.push({since:start,until:end});
     for (let i=0; i<reportIds.length; i+=75) {
       const value = reportIds.slice(i,i+75);
       const filtering = JSON.stringify([{field:'ad.id',operator:'IN',value}]);
-      const page = await api.list(account+'/insights',{...common,...query,filtering});
-      // Account-level filters can omit archived ads. Re-query missing historical IDs directly.
-      for (const id of value) {
-        const previous = scope.get(id).old;
-        if (!previous || page.some(r=>r.ad_id===id)) continue;
-        if (query.breakdowns==='video_asset') continue;
-        // Closed ads retain their verified country when absent from the account breakdown.
-        if (query.breakdowns==='country' && previous.status==='archived' && scope.get(id).status==='archived') continue;
-        if (!query.time_increment && !query.breakdowns && previous.status==='archived') continue;
+      const page = [];
+      for (const range of windows) {
+        const part = await api.list(account+'/insights',{...common,...query,filtering,time_range:JSON.stringify(range)});
+        check(part.every(r=>r.date_start>=range.since && r.date_stop<=range.until), 'Unexpected window in report');
+        page.push(...part);
+      }
+      // A historical ad missing in the initial month also needs its full history
+      // checked when the latest month has delivery. Replace, never append overlapping rows.
+      const absent = value.filter(id=>{
+        const previous=scope.get(id).old;
+        if (!previous || query.breakdowns==='video_asset') return false;
+        if (query.breakdowns==='country' && previous.status==='archived' && scope.get(id).status==='archived') return false;
+        if (!query.time_increment && !query.breakdowns && previous.status==='archived') return false;
+        return !page.some(r=>r.ad_id===id && r.date_start<=windows[0].until);
+      });
+      const replace = (list,subset)=>{
+        check(list.every(r=>subset.includes(r.ad_id)),'Unexpected ad in historical report');
+        for (const id of subset) {
+          const own=list.filter(r=>r.ad_id===id);
+          if (!own.length) continue;
+          for (let j=page.length-1;j>=0;j--) if (page[j].ad_id===id) page.splice(j,1);
+          page.push(...own);
+        }
+      };
+      let missing=absent;
+      // Request omitted historical IDs together before using individual fallbacks.
+      if (absent.length>1) {
+        const backup=JSON.stringify([{field:'ad.id',operator:'IN',value:absent},
+          {field:'ad.effective_status',operator:'IN',value:['ACTIVE','PAUSED','ARCHIVED','DELETED','CAMPAIGN_PAUSED','ADSET_PAUSED']}]);
+        try {
+          const found=await api.list(account+'/insights',{...common,...query,filtering:backup});
+          replace(found,absent);
+          missing=absent.filter(id=>!found.some(r=>r.ad_id===id && r.date_start<=windows[0].until));
+        } catch(err) {
+          if (!err.unsupported) throw err;
+          console.warn('Status filter unavailable for '+kind);
+        }
+      }
+      console.log('Read '+kind+' batch: '+page.length+' rows, '+absent.length+' missing, '+missing.length+' individual lookups pending');
+      check(missing.length<=7,'Too many missing historical ads in '+kind+'; stopped before individual requests');
+      for (const id of missing) {
         const own = await api.list(id+'/insights',{...common,...query});
-        check(own.every(r=>r.ad_id===id),'Unexpected ad in individual report');
-        page.push(...own);
+        replace(own,[id]);
       }
       for (const r of page) {
         check(value.includes(r.ad_id), 'Unexpected ad in scoped query');
