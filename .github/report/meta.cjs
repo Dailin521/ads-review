@@ -218,6 +218,10 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
   const common = {level:'ad',time_range:JSON.stringify({since:start,until:end}),
     use_unified_attribution_setting:'true',action_report_time:'mixed'};
   const ids = [...scope.keys()];
+  // An ad.id filter alone can hide historical delivery for entire campaigns.
+  // Preserve the actual inventory states as well as archived and deleted delivery.
+  const deliveryStatuses=[...new Set(['ACTIVE','PAUSED','ARCHIVED','DELETED','CAMPAIGN_PAUSED','ADSET_PAUSED',
+    ...inventory.filter(r=>scope.has(r.id)).map(r=>r.effective_status)])];
   console.log('Scoped inventory size: '+ids.length);
   async function insights(query, reportIds=ids) {
     const rows = [];
@@ -235,7 +239,8 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
     } else windows.push({since:start,until:end});
     for (let i=0; i<reportIds.length; i+=75) {
       const value = reportIds.slice(i,i+75);
-      const filtering = JSON.stringify([{field:'ad.id',operator:'IN',value}]);
+      const filtering = JSON.stringify([{field:'ad.id',operator:'IN',value},
+        {field:'ad.effective_status',operator:'IN',value:deliveryStatuses}]);
       const page = [];
       for (const range of windows) {
         const part = await api.list(account+'/insights',{...common,...query,filtering,time_range:JSON.stringify(range)});
@@ -263,15 +268,14 @@ async function read({token,accountId,start,end,version='v27.0',baseline,appId,in
       let missing=absent;
       // Request omitted historical IDs together before using individual fallbacks.
       if (absent.length>1) {
-        const backup=JSON.stringify([{field:'ad.id',operator:'IN',value:absent},
-          {field:'ad.effective_status',operator:'IN',value:['ACTIVE','PAUSED','ARCHIVED','DELETED','CAMPAIGN_PAUSED','ADSET_PAUSED']}]);
+        const backup=JSON.stringify([{field:'ad.id',operator:'IN',value:absent}]);
         try {
           const found=await api.list(account+'/insights',{...common,...query,filtering:backup});
           replace(found,absent);
           missing=absent.filter(id=>!found.some(r=>r.ad_id===id && r.date_start<=windows[0].until));
         } catch(err) {
           if (!err.unsupported) throw err;
-          console.warn('Status filter unavailable for '+kind);
+          console.warn('Historical fallback unavailable for '+kind);
         }
       }
       console.log('Read '+kind+' batch: '+page.length+' rows, '+absent.length+' missing, '+missing.length+' individual lookups pending');
